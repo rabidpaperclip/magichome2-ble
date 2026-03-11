@@ -1,0 +1,464 @@
+# ESPHome BLE controller for SurpLife deck lights
+# ESP32-C6-DevKitC-1-N8 — acts as BLE-to-HA bridge
+#
+# Protocol reverse-engineered from HCI snoop logs (2026-03-07/08)
+# Device: E4:98:BB:31:B5:61 (YIQU/SurpLife BLE string lights)
+# App: SurpLife (com.zennge.magichome2 / MagicHome2 rebrand)
+#
+# GATT: Service 0xFFFF, Write char 0xFF01, Notify char 0xFF02
+# Protocol: [seq:2][80 00][len_outer:2][len_inner:1][payload]
+#
+# Device hue scale (non-linear, compressed green-blue range):
+#   0=Red, 30=Orange, 60=YellowGreen, 90=Green,
+#   120=Cyan, 135=Blue, 150=BlueViolet, 176=Purple, 228=Pink
+#
+# Flash: esphome run decklights.yaml
+
+esphome:
+  name: decklights
+  friendly_name: Deck Lights
+  on_boot:
+    priority: -10
+    then:
+      - lambda: id(ble_seq) = 0;
+
+esp32:
+  board: esp32-c6-devkitc-1
+  framework:
+    type: esp-idf
+    version: "5.3.2"
+    platform_version: "53.03.10"
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Decklights-Setup"
+    password: !secret ap_password
+
+captive_portal:
+
+logger:
+  hardware_uart: USB_CDC
+
+api:
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# --- BLE Client ---
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: false
+    interval: 1200ms
+    window: 50ms
+
+bluetooth_proxy:
+  active: false
+
+ble_client:
+  - mac_address: "E4:98:BB:31:B5:61"
+    id: surplife
+    on_connect:
+      then:
+        - logger.log: "Connected to SurpLife deck lights"
+        - lambda: id(ble_connected) = true;
+    on_disconnect:
+      then:
+        - logger.log: "Disconnected from SurpLife deck lights"
+        - lambda: id(ble_connected) = false;
+
+# --- Globals ---
+
+globals:
+  - id: ble_seq
+    type: int
+    restore_value: yes
+    initial_value: "0"
+  - id: ble_connected
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: current_hue
+    type: int
+    restore_value: yes
+    initial_value: "0"
+  - id: current_sat
+    type: int
+    restore_value: yes
+    initial_value: "100"
+  - id: current_bri
+    type: int
+    restore_value: yes
+    initial_value: "100"
+  - id: current_speed
+    type: int
+    restore_value: yes
+    initial_value: "80"
+  - id: power_toggling
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+# --- Dummy outputs for light platform (BLE write happens in on_state) ---
+
+output:
+  - platform: template
+    id: out_r
+    type: float
+    write_action: []
+  - platform: template
+    id: out_g
+    type: float
+    write_action: []
+  - platform: template
+    id: out_b
+    type: float
+    write_action: []
+
+# --- Light entity (HA color picker + on/off + brightness) ---
+
+light:
+  - platform: rgb
+    id: deck_light
+    name: "Deck Lights"
+    red: out_r
+    green: out_g
+    blue: out_b
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - lambda: id(power_toggling) = true;
+      - script.execute: send_toggle
+      - delay: 400ms
+      - script.execute: sync_light_to_device
+      - lambda: id(power_toggling) = false;
+    on_turn_off:
+      - lambda: id(power_toggling) = true;
+      - script.execute: send_toggle
+      - delay: 200ms
+      - lambda: id(power_toggling) = false;
+    on_state:
+      # Debounce: outputs fire individually (R, G, B), wait for all to settle
+      - delay: 100ms
+      - if:
+          condition:
+            lambda: 'return id(deck_light).current_values.is_on() && !id(power_toggling);'
+          then:
+            - script.execute: sync_light_to_device
+
+# --- BLE write scripts ---
+
+script:
+  # Convert light entity RGB to device HSB and send legacy color command
+  - id: sync_light_to_device
+    mode: restart
+    then:
+      - lambda: |-
+          auto vals = id(deck_light).remote_values;
+          float r = vals.get_red();
+          float g = vals.get_green();
+          float b = vals.get_blue();
+          float bri = vals.get_brightness();
+
+          // RGB to standard HSV (0-360 hue)
+          float max_c = std::max({r, g, b});
+          float min_c = std::min({r, g, b});
+          float delta = max_c - min_c;
+          float hue_deg = 0, sat = 0;
+
+          if (delta > 0.001f) {
+            sat = delta / max_c;
+            if (max_c == r) {
+              hue_deg = 60.0f * fmod((g - b) / delta, 6.0f);
+            } else if (max_c == g) {
+              hue_deg = 60.0f * ((b - r) / delta + 2.0f);
+            } else {
+              hue_deg = 60.0f * ((r - g) / delta + 4.0f);
+            }
+            if (hue_deg < 0) hue_deg += 360.0f;
+          }
+
+          // Map standard hue (0-360) to device hue (0-255)
+          // Non-linear: compressed green-to-blue range
+          //   0-120° (Red→Green)  → device 0-90
+          //   120-240° (Green→Blue) → device 90-135
+          //   240-360° (Blue→Red)  → device 135-255
+          int dev_hue;
+          if (hue_deg < 120.0f)
+            dev_hue = (int)(hue_deg * 90.0f / 120.0f);
+          else if (hue_deg < 240.0f)
+            dev_hue = 90 + (int)((hue_deg - 120.0f) * 45.0f / 120.0f);
+          else
+            dev_hue = 135 + (int)((hue_deg - 240.0f) * 120.0f / 120.0f);
+
+          id(current_hue) = dev_hue;
+          id(current_sat) = (int)(sat * 100.0f);
+          id(current_bri) = (int)(bri * 100.0f);
+          if (id(current_bri) < 1) id(current_bri) = 1;
+
+          ESP_LOGD("decklights", "Color sync: RGB(%.2f,%.2f,%.2f) → hue_deg=%.0f → dev H=%d S=%d B=%d",
+                   r, g, b, hue_deg, id(current_hue), id(current_sat), id(current_bri));
+      - script.execute: send_color
+
+  # Send scene/effect command
+  - id: send_scene
+    mode: restart
+    parameters:
+      effect_id: int
+      num_colors: int
+      c0h: int
+      c0s: int
+      c0b: int
+      c1h: int
+      c1s: int
+      c1b: int
+      c2h: int
+      c2s: int
+      c2b: int
+      c3h: int
+      c3s: int
+      c3b: int
+      c4h: int
+      c4s: int
+      c4b: int
+      c5h: int
+      c5s: int
+      c5b: int
+      c6h: int
+      c6s: int
+      c6b: int
+    then:
+      - if:
+          condition:
+            lambda: "return id(ble_connected);"
+          then:
+            - ble_client.ble_write:
+                id: surplife
+                service_uuid: "0000ffff-0000-1000-8000-00805f9b34fb"
+                characteristic_uuid: "0000ff01-0000-1000-8000-00805f9b34fb"
+                value: !lambda |-
+                  id(ble_seq) += 1;
+                  int seq = id(ble_seq);
+                  int bri = id(current_bri);
+                  int spd = id(current_speed);
+                  int eid = effect_id;
+                  int nc = num_colors;
+
+                  std::vector<uint8_t> payload = {
+                    0x0a, 0xe1, 0x21, 0x00,
+                    (uint8_t)(bri & 0xFF),
+                    (uint8_t)(eid & 0xFF),
+                    0x00, 0x01, 0x64,
+                    (uint8_t)(spd & 0xFF),
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    (uint8_t)(nc & 0xFF)
+                  };
+
+                  int hues[] = {c0h, c1h, c2h, c3h, c4h, c5h, c6h};
+                  int sats[] = {c0s, c1s, c2s, c3s, c4s, c5s, c6s};
+                  int bris[] = {c0b, c1b, c2b, c3b, c4b, c5b, c6b};
+                  for (int i = 0; i < nc && i < 7; i++) {
+                    payload.push_back((uint8_t)(hues[i] & 0xFF));
+                    payload.push_back((uint8_t)(sats[i] & 0xFF));
+                    payload.push_back((uint8_t)(bris[i] & 0xFF));
+                    payload.push_back(0x00);
+                    payload.push_back(0x00);
+                  }
+
+                  int len_inner = payload.size();
+                  int len_outer = len_inner - 1;
+
+                  std::vector<uint8_t> pkt;
+                  pkt.push_back((uint8_t)((seq >> 8) & 0xFF));
+                  pkt.push_back((uint8_t)(seq & 0xFF));
+                  pkt.push_back(0x80);
+                  pkt.push_back(0x00);
+                  pkt.push_back((uint8_t)((len_outer >> 8) & 0xFF));
+                  pkt.push_back((uint8_t)(len_outer & 0xFF));
+                  pkt.push_back((uint8_t)(len_inner & 0xFF));
+                  pkt.insert(pkt.end(), payload.begin(), payload.end());
+
+                  ESP_LOGD("decklights", "Scene: eid=0x%02X bri=%d spd=%d nc=%d len=%d", eid, bri, spd, nc, pkt.size());
+                  return pkt;
+
+  # Send legacy color command (solid color from picker)
+  - id: send_color
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: "return id(ble_connected);"
+          then:
+            - ble_client.ble_write:
+                id: surplife
+                service_uuid: "0000ffff-0000-1000-8000-00805f9b34fb"
+                characteristic_uuid: "0000ff01-0000-1000-8000-00805f9b34fb"
+                value: !lambda |-
+                  id(ble_seq) += 1;
+                  int seq = id(ble_seq);
+                  int hue = id(current_hue);
+                  int sat = id(current_sat);
+                  int bri = id(current_bri);
+                  ESP_LOGD("decklights", "Color: seq=%d hue=%d sat=%d bri=%d", seq, hue, sat, bri);
+                  return {
+                    (uint8_t)((seq >> 8) & 0xFF), (uint8_t)(seq & 0xFF),
+                    0x80, 0x00, 0x00, 0x0e, 0x0f, 0x0a,
+                    0xe0, 0x01, 0x00, 0xc1,
+                    (uint8_t)(hue & 0xFF),
+                    (uint8_t)(sat & 0xFF),
+                    (uint8_t)(bri & 0xFF),
+                    0x00, 0x00, 0x00, 0x00,
+                    0x14, 0x00, 0x00
+                  };
+
+  # Power toggle
+  - id: send_toggle
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: "return id(ble_connected);"
+          then:
+            - ble_client.ble_write:
+                id: surplife
+                service_uuid: "0000ffff-0000-1000-8000-00805f9b34fb"
+                characteristic_uuid: "0000ff01-0000-1000-8000-00805f9b34fb"
+                value: !lambda |-
+                  id(ble_seq) += 1;
+                  int seq = id(ble_seq);
+                  ESP_LOGD("decklights", "TOGGLE: seq=%d", seq);
+                  return {
+                    (uint8_t)((seq >> 8) & 0xFF), (uint8_t)(seq & 0xFF),
+                    0x80, 0x00, 0x00, 0x0e, 0x0f, 0x0a,
+                    0xe0, 0x01, 0x00, 0x24,
+                    0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+                  };
+            - logger.log: "Toggle sent"
+
+# --- Effect Selector ---
+
+select:
+  - platform: template
+    name: "Deck Effect"
+    id: deck_effect
+    optimistic: true
+    options:
+      - "Solid Color"
+      - "Christmas1"
+      - "Christmas2"
+      - "Christmas3"
+      - "Halloween1"
+      - "Halloween2"
+      - "Halloween3"
+      - "Valentine's Day"
+      - "Thanksgiving"
+      - "Mother's Day"
+      - "Father's Day"
+      - "New Year"
+      - "Children's Day"
+      - "Easter"
+      - "Birthday"
+      - "St. Patrick's Day"
+      - "Meteor Shower"
+      - "Fantasy Fireworks"
+      - "Summer Wind"
+      - "Moonlight"
+      - "Dynamic Rhythm"
+      - "Champagne Party"
+      - "Movie Night"
+      - "Rainbow Cycle"
+      - "Rainbow Smooth"
+      - "Color Chase"
+      - "Two-Color Pulse"
+      - "Gradient Shift"
+      - "Smooth Transition"
+      - "Strobe Flash"
+    initial_option: "Solid Color"
+    set_action:
+      - lambda: |-
+          std::string e = x;
+          ESP_LOGD("decklights", "Effect selected: %s", e.c_str());
+
+          if (e == "Solid Color") {
+            id(sync_light_to_device).execute();
+            return;
+          }
+
+          // Effect lookup: {effect_id, num_colors, colors as device hue values}
+          int eid=0, nc=0;
+          int h[7]={0}, s[7]={0}, b[7]={0};
+
+          if (e == "Christmas1")         { eid=0x19; nc=5; h[0]=0; s[0]=100; b[0]=100; h[1]=120; s[1]=100; b[1]=100; h[2]=0; s[2]=100; b[2]=100; h[3]=0; s[3]=100; b[3]=100; h[4]=30; s[4]=100; b[4]=100; }
+          else if (e == "Christmas2")    { eid=0x14; nc=4; h[0]=60; s[0]=100; b[0]=100; h[1]=135; s[1]=100; b[1]=100; h[2]=30; s[2]=100; b[2]=100; h[3]=11; s[3]=100; b[3]=100; }
+          else if (e == "Christmas3")    { eid=0x0a; nc=7; h[0]=0; s[0]=100; b[0]=100; h[1]=30; s[1]=100; b[1]=100; h[2]=0; s[2]=100; b[2]=100; h[3]=30; s[3]=100; b[3]=100; h[4]=0; s[4]=100; b[4]=100; h[5]=30; s[5]=100; b[5]=100; h[6]=0; s[6]=0; b[6]=100; }
+          else if (e == "Halloween1")    { eid=0x0b; nc=4; h[0]=0; s[0]=100; b[0]=100; h[1]=0; s[1]=100; b[1]=100; h[2]=0; s[2]=100; b[2]=100; h[3]=120; s[3]=100; b[3]=100; }
+          else if (e == "Halloween2")    { eid=0x02; nc=2; h[0]=30; s[0]=100; b[0]=100; h[1]=14; s[1]=100; b[1]=100; }
+          else if (e == "Halloween3")    { eid=0x20; nc=3; h[0]=120; s[0]=100; b[0]=100; h[1]=0; s[1]=100; b[1]=100; h[2]=120; s[2]=100; b[2]=100; }
+          else if (e == "Valentine's Day") { eid=0x0d; nc=4; h[0]=0; s[0]=100; b[0]=100; h[1]=23; s[1]=100; b[1]=100; h[2]=135; s[2]=100; b[2]=100; h[3]=165; s[3]=100; b[3]=100; }
+          else if (e == "Thanksgiving")  { eid=0x16; nc=3; h[0]=150; s[0]=100; b[0]=100; h[1]=90; s[1]=100; b[1]=100; h[2]=14; s[2]=100; b[2]=100; }
+          else if (e == "Mother's Day")  { eid=0x21; nc=6; h[0]=60; s[0]=100; b[0]=100; h[1]=56; s[1]=100; b[1]=100; h[2]=0; s[2]=100; b[2]=100; h[3]=60; s[3]=100; b[3]=100; h[4]=56; s[4]=100; b[4]=100; h[5]=56; s[5]=100; b[5]=100; }
+          else if (e == "Father's Day")  { eid=0x11; nc=7; h[0]=10; s[0]=100; b[0]=100; h[1]=0; s[1]=100; b[1]=100; h[2]=10; s[2]=100; b[2]=100; h[3]=0; s[3]=100; b[3]=100; h[4]=10; s[4]=100; b[4]=100; h[5]=0; s[5]=100; b[5]=100; h[6]=10; s[6]=100; b[6]=100; }
+          else if (e == "New Year")      { eid=0x0a; nc=7; h[0]=0; s[0]=100; b[0]=100; h[1]=60; s[1]=100; b[1]=100; h[2]=120; s[2]=100; b[2]=100; h[3]=30; s[3]=100; b[3]=100; h[4]=150; s[4]=100; b[4]=100; h[5]=90; s[5]=100; b[5]=100; h[6]=0; s[6]=0; b[6]=100; }
+          else if (e == "Children's Day") { eid=0x0e; nc=3; h[0]=90; s[0]=100; b[0]=100; h[1]=60; s[1]=100; b[1]=100; h[2]=30; s[2]=100; b[2]=100; }
+          else if (e == "Easter")        { eid=0x0e; nc=2; h[0]=14; s[0]=100; b[0]=100; h[1]=0; s[1]=100; b[1]=100; }
+          else if (e == "Birthday")      { eid=0x14; nc=4; h[0]=0; s[0]=100; b[0]=100; h[1]=0; s[1]=100; b[1]=100; h[2]=60; s[2]=100; b[2]=100; h[3]=30; s[3]=100; b[3]=100; }
+          else if (e == "St. Patrick's Day") { eid=0x13; nc=2; h[0]=90; s[0]=100; b[0]=100; h[1]=30; s[1]=100; b[1]=100; }
+          else if (e == "Meteor Shower") { eid=0x11; nc=4; h[0]=60; s[0]=100; b[0]=100; h[1]=30; s[1]=100; b[1]=100; h[2]=14; s[2]=100; b[2]=100; h[3]=90; s[3]=100; b[3]=100; }
+          else if (e == "Fantasy Fireworks") { eid=0x0f; nc=2; h[0]=14; s[0]=100; b[0]=100; h[1]=5; s[1]=100; b[1]=100; }
+          else if (e == "Summer Wind")   { eid=0x0e; nc=5; h[0]=120; s[0]=100; b[0]=100; h[1]=75; s[1]=100; b[1]=100; h[2]=15; s[2]=100; b[2]=100; h[3]=75; s[3]=100; b[3]=100; h[4]=120; s[4]=100; b[4]=100; }
+          else if (e == "Moonlight")     { eid=0x0f; nc=3; h[0]=120; s[0]=100; b[0]=100; h[1]=104; s[1]=100; b[1]=100; h[2]=90; s[2]=100; b[2]=100; }
+          else if (e == "Dynamic Rhythm") { eid=0x1d; nc=2; h[0]=60; s[0]=100; b[0]=100; h[1]=30; s[1]=100; b[1]=100; }
+          else if (e == "Champagne Party") { eid=0x0d; nc=1; h[0]=14; s[0]=100; b[0]=100; }
+          else if (e == "Movie Night")   { eid=0x0d; nc=6; h[0]=0; s[0]=100; b[0]=100; h[1]=150; s[1]=100; b[1]=100; h[2]=120; s[2]=100; b[2]=100; h[3]=90; s[3]=100; b[3]=100; h[4]=60; s[4]=100; b[4]=100; h[5]=30; s[5]=100; b[5]=100; }
+          else if (e == "Rainbow Cycle") { eid=0x01; nc=6; h[0]=0; s[0]=100; b[0]=100; h[1]=150; s[1]=100; b[1]=100; h[2]=120; s[2]=100; b[2]=100; h[3]=90; s[3]=100; b[3]=100; h[4]=60; s[4]=100; b[4]=100; h[5]=30; s[5]=100; b[5]=100; }
+          else if (e == "Rainbow Smooth") { eid=0x16; nc=7; h[0]=0; s[0]=100; b[0]=100; h[1]=60; s[1]=100; b[1]=100; h[2]=120; s[2]=100; b[2]=100; h[3]=30; s[3]=100; b[3]=100; h[4]=150; s[4]=100; b[4]=100; h[5]=90; s[5]=100; b[5]=100; h[6]=0; s[6]=0; b[6]=100; }
+          else if (e == "Color Chase")   { eid=0x19; nc=7; h[0]=0; s[0]=100; b[0]=100; h[1]=60; s[1]=100; b[1]=100; h[2]=120; s[2]=100; b[2]=100; h[3]=30; s[3]=100; b[3]=100; h[4]=150; s[4]=100; b[4]=100; h[5]=90; s[5]=100; b[5]=100; h[6]=0; s[6]=0; b[6]=100; }
+          else if (e == "Two-Color Pulse") { eid=0x1a; nc=2; h[0]=0; s[0]=100; b[0]=100; h[1]=135; s[1]=100; b[1]=100; }
+          else if (e == "Gradient Shift") { eid=0x1d; nc=4; h[0]=0; s[0]=100; b[0]=100; h[1]=60; s[1]=100; b[1]=100; h[2]=120; s[2]=100; b[2]=100; h[3]=150; s[3]=100; b[3]=100; }
+          else if (e == "Smooth Transition") { eid=0x20; nc=6; h[0]=0; s[0]=100; b[0]=100; h[1]=150; s[1]=100; b[1]=100; h[2]=120; s[2]=100; b[2]=100; h[3]=90; s[3]=100; b[3]=100; h[4]=60; s[4]=100; b[4]=100; h[5]=30; s[5]=100; b[5]=100; }
+          else if (e == "Strobe Flash")  { eid=0x04; nc=3; h[0]=0; s[0]=100; b[0]=100; h[1]=60; s[1]=100; b[1]=100; h[2]=120; s[2]=100; b[2]=100; }
+          else { return; }
+
+          id(send_scene).execute(eid, nc, h[0],s[0],b[0], h[1],s[1],b[1], h[2],s[2],b[2], h[3],s[3],b[3], h[4],s[4],b[4], h[5],s[5],b[5], h[6],s[6],b[6]);
+
+# --- Speed Slider ---
+
+number:
+  - platform: template
+    name: "Deck Speed"
+    id: deck_speed
+    min_value: 1
+    max_value: 100
+    step: 1
+    initial_value: 80
+    optimistic: true
+    set_action:
+      - globals.set:
+          id: current_speed
+          value: !lambda "return (int)x;"
+
+# --- Status ---
+
+binary_sensor:
+  - platform: template
+    name: "Deck Lights BLE Connected"
+    lambda: "return id(ble_connected);"
+    device_class: connectivity
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "Decklights IP"
+    ssid:
+      name: "Decklights WiFi"
+
+sensor:
+  - platform: wifi_signal
+    name: "Decklights WiFi Signal"
+    update_interval: 60s
+
+  - platform: uptime
+    name: "Decklights Uptime"

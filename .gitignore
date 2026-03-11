@@ -1,0 +1,6 @@
+secrets.yaml
+*.log
+*.zip
+__pycache__/
+.esphome/
+.venv/

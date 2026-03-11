@@ -1,0 +1,24 @@
+# Minimal test config — WiFi + API only, no BLE
+esphome:
+  name: decklights
+  friendly_name: Deck Lights
+
+esp32:
+  board: esp32-c6-devkitc-1
+  framework:
+    type: esp-idf
+    version: "5.3.2"
+    platform_version: "53.03.10"
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger:
+  hardware_uart: USB_CDC
+
+api:
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
